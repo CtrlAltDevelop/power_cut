@@ -194,12 +194,23 @@ them by hand.
 | Power event times | positional args, e.g. `10:00 12:00` | `-Times 10:00,12:00` |
 | Minutes of warning | `--lead 5` | `-Lead 5` |
 | Default | `10:00 12:00`, lead 2 | `10:00,12:00`, lead 2 |
-| Days | every day | every day |
+| Days | `--days sat-wed` or `--days mon,wed,fri` (default: every day) | `-Days Saturday,Sunday,Monday` (default: every day) |
+| Your own pop-up text | `--message "Save everything"` | `-Message "Save everything"` (no double quotes) |
+| Skip today only | `skip` / `unskip` | `-Skip` / `-Unskip` |
 | Status | `status` | `-Status` |
 | Test pop-up | `test` | `-Test` |
 | Pause / resume | `disable` / `enable` | `-Disable` / `-Enable` |
 | Remove | `uninstall` | `-Uninstall` |
 | Survives reboot | yes | yes |
+
+### Pop-up buttons
+
+- **macOS:** **OK** (default), **Snooze 1 min** (shown while at least 2 minutes remain) and **Shut Down Now**.
+- **Windows:** a snooze button (remind again in 1 minute) and, only if hibernation is
+  enabled on the PC, a hibernate button. The pop-up text says which button does what.
+  Enable hibernation with `powercfg /hibernate on` (as administrator).
+
+Apple silicon Macs cannot hibernate, so the Mac button shuts down instead.
 
 ---
 
