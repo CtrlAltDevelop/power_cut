@@ -11,8 +11,18 @@
 # Change how early the warning appears:
 #   bash install-mac-reminders.sh --lead 5 10:00 12:00
 #
+# Only on some days (names, comma list or range):
+#   bash install-mac-reminders.sh --days sat-wed 09:00 11:00
+#   bash install-mac-reminders.sh --days mon,wed,fri 09:00
+#
+# Use your own pop-up text:
+#   bash install-mac-reminders.sh --message "Save and close everything" 09:00
+#
 # Show what is installed:   bash install-mac-reminders.sh status
 # Test a warning now:       bash install-mac-reminders.sh test
+#
+# Skip only today's warnings: bash install-mac-reminders.sh skip
+# Undo that skip:             bash install-mac-reminders.sh unskip
 #
 # Cancel temporarily:       bash install-mac-reminders.sh disable
 # Switch back on:           bash install-mac-reminders.sh enable
@@ -30,6 +40,10 @@ UID_NUM="$(id -u)"
 DEFAULT_TIMES=(10:00 12:00)
 LEAD=2
 GENERATOR_SECONDS=20
+MESSAGE=""
+DAYS=""
+SKIP_FILE="$HOME/.power_cut_skip"
+DAY_NAMES=(Sun Mon Tue Wed Thu Fri Sat)
 
 die () { echo "Error: $*" >&2; exit 1; }
 
@@ -42,6 +56,34 @@ to_minutes () {
     local h=$((10#${BASH_REMATCH[1]})) m=$((10#${BASH_REMATCH[2]}))
     (( h <= 23 )) || die "bad time '$t' — hour must be 00-23"
     echo $(( h * 60 + m ))
+}
+
+# "mon" -> 1 (launchd weekday, Sunday = 0)
+day_num () {
+    case "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')" in
+        sun) echo 0 ;; mon) echo 1 ;; tue) echo 2 ;; wed) echo 3 ;;
+        thu) echo 4 ;; fri) echo 5 ;; sat) echo 6 ;;
+        *) die "bad day '$1' — use sun, mon, tue, wed, thu, fri, sat" ;;
+    esac
+}
+
+# "sat-wed" or "mon,wed,fri" -> "6 0 1 2 3" / "1 3 5"
+parse_days () {
+    local out="" part a b
+    local IFS=,
+    for part in $1; do
+        if [[ "$part" == *-* ]]; then
+            a="$(day_num "${part%-*}")" || exit 1; b="$(day_num "${part#*-}")" || exit 1
+            while :; do
+                out+="$a "
+                [ "$a" = "$b" ] && break
+                a=$(( (a + 1) % 7 ))
+            done
+        else
+            a="$(day_num "$part")" || exit 1; out+="$a "
+        fi
+    done
+    echo "$out"
 }
 
 # 600 -> "10:00 AM"
@@ -79,29 +121,67 @@ remove_all () {
 warning_command () {
     local event_min="$1"
     local clock; clock="$(to_clock "$event_min")"
-    local body="Power switch-over at ${clock} — about ${GENERATOR_SECONDS} seconds without power.
+    local body
+    if [ -n "$MESSAGE" ]; then
+        body="$MESSAGE"
+    else
+        body="Power switch-over at ${clock} — about ${GENERATOR_SECONDS} seconds without power.
 
 1. Save all your work now
 2. Quit anything mid-task (copies, exports, builds, updates)
 3. Shut down the Mac if it is a desktop without a UPS"
+    fi
+    # AppleScript string escaping; %q below makes the value safe for bash.
+    body="$(printf '%s' "$body" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')"
 
-    # POWERCUT_FORCE=1 skips the freshness check (used by "test").
+    printf 'event=%s\nlead=%s\nclock=%q\nbody=%q\nskipfile=%q\n' \
+        "$event_min" "$LEAD" "$clock" "$body" "$SKIP_FILE"
+    # POWERCUT_FORCE=1 skips the freshness and skip-today checks (used by "test").
     # Without it, a warning that launchd held back while the Mac was off or
     # asleep is dropped instead of popping up hours late for a cut that has
     # already happened.
-    cat <<CMD
-now=\$(( 10#\$(/bin/date +%H) * 60 + 10#\$(/bin/date +%M) ))
-left=\$(( ${event_min} - now ))
-if [ "\${POWERCUT_FORCE:-0}" != "1" ] && { [ "\$left" -lt -1 ] || [ "\$left" -gt $(( LEAD + 3 )) ]; }; then
+    cat <<'CMD'
+now=$(( 10#$(/bin/date +%H) * 60 + 10#$(/bin/date +%M) ))
+left=$(( event - now ))
+if [ "${POWERCUT_FORCE:-0}" = "1" ]; then
+    left=$lead
+elif [ "$left" -lt -1 ] || [ "$left" -gt $(( lead + 3 )) ] \
+     || [ "$(cat "$skipfile" 2>/dev/null)" = "$(/bin/date +%F)" ]; then
     exit 0
 fi
 for i in 1 2 3; do /usr/bin/afplay /System/Library/Sounds/Sosumi.aiff; done &
-choice=\$(/usr/bin/osascript -e 'display alert "POWER CUT in ${LEAD} min (${clock})" message "${body}" buttons {"OK", "Shut Down Now"} default button "OK" as critical giving up after 120' 2>/dev/null) || \
-/usr/bin/osascript -e 'display notification "${body}" with title "POWER CUT in ${LEAD} min (${clock})" sound name "Sosumi"'
+choice=""
+while :; do
+    when="in $left min"; [ "$left" -lt 1 ] && when="NOW"
+    btns='"OK"'; [ "$left" -ge 2 ] && btns='"OK", "Snooze 1 min"'
+    btns="$btns, \"Shut Down Now\""
+    title="POWER CUT $when ($clock)"
+    choice=$(/usr/bin/osascript -e "display alert \"$title\" message \"$body\" buttons {$btns} default button \"OK\" as critical giving up after 120" 2>/dev/null) || {
+        /usr/bin/osascript -e "display notification \"$body\" with title \"$title\" sound name \"Sosumi\""
+        break
+    }
+    case "$choice" in
+        *Snooze*)
+            sleep 60
+            now=$(( 10#$(/bin/date +%H) * 60 + 10#$(/bin/date +%M) ))
+            if [ "${POWERCUT_FORCE:-0}" = "1" ]; then left=$(( left - 1 )); else left=$(( event - now )); fi
+            [ "$left" -lt -1 ] && break
+            continue ;;
+    esac
+    break
+done
 wait
 # Apple silicon has no real hibernate and sleep keeps RAM powered, so shut down.
-case "\$choice" in *"Shut Down Now"*) /usr/bin/osascript -e 'tell application "System Events" to shut down' ;; esac
+case "$choice" in *"Shut Down Now"*) /usr/bin/osascript -e 'tell application "System Events" to shut down' ;; esac
 CMD
+}
+
+# "1 2" -> "Mon Tue"; empty -> "every day"
+days_label () {
+    local d out=""
+    [ -n "$1" ] || { echo "every day"; return; }
+    for d in $1; do out+="${DAY_NAMES[$d]} "; done
+    echo "${out% }"
 }
 
 make_agent () {
@@ -115,7 +195,15 @@ make_agent () {
     local cmd_xml; cmd_xml="$(warning_command "$event_min" | escape_xml)"
 
     # No Weekday key: launchd then fires it every day of the week.
-    local cal="        <dict><key>Hour</key><integer>${hour}</integer><key>Minute</key><integer>${minute}</integer></dict>"$'\n'
+    local cal="" d
+    local when="<key>Hour</key><integer>${hour}</integer><key>Minute</key><integer>${minute}</integer>"
+    if [ -z "$DAYS" ]; then
+        cal="        <dict>${when}</dict>"$'\n'
+    else
+        for d in $DAYS; do
+            cal+="        <dict>${when}<key>Weekday</key><integer>${d}</integer></dict>"$'\n'
+        done
+    fi
 
     cat > "$plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -143,8 +231,8 @@ PLIST
 
     launchctl bootout "gui/${UID_NUM}/${label}" 2>/dev/null || true
     launchctl bootstrap "gui/${UID_NUM}" "$plist"
-    printf '  installed: %-24s warns at %s for the %s event (every day)\n' \
-        "$label" "$(to_clock "$warn_min")" "$(to_clock "$event_min")"
+    printf '  installed: %-24s warns at %s for the %s event (%s)\n' \
+        "$label" "$(to_clock "$warn_min")" "$(to_clock "$event_min")" "$(days_label "$DAYS")"
 }
 
 # --- arguments ---------------------------------------------------------------
@@ -156,12 +244,18 @@ TIMES=()
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        install|uninstall|status|test|disable|enable) ACTION="$1"; shift ;;
+        install|uninstall|status|test|disable|enable|skip|unskip) ACTION="$1"; shift ;;
         --lead)
             [ $# -ge 2 ] || die "--lead needs a number of minutes"
             [[ "$2" =~ ^[0-9]+$ ]] && (( $2 >= 1 && $2 <= 120 )) || die "--lead must be 1-120 minutes"
             LEAD="$2"; shift 2 ;;
-        -h|--help) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        --days)
+            [ $# -ge 2 ] || die "--days needs days, e.g. sat-wed or mon,wed,fri"
+            DAYS="$(parse_days "$2")" || exit 1; shift 2 ;;
+        --message)
+            [ $# -ge 2 ] && [ -n "$2" ] || die "--message needs some text"
+            MESSAGE="$2"; shift 2 ;;
+        -h|--help) sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         -*) die "unknown option '$1'" ;;
         *) TIMES+=("$1"); shift ;;
     esac
@@ -198,6 +292,15 @@ case "$ACTION" in
         done < <(installed_labels)
         [ "$found" = 1 ] || echo "  nothing installed — run the installer first"
         exit 0 ;;
+    skip)
+        /bin/date +%F > "$SKIP_FILE"
+        echo "Today's warnings are skipped. Tomorrow they come back by themselves."
+        echo "Undo with:  bash $0 unskip"
+        exit 0 ;;
+    unskip)
+        rm -f "$SKIP_FILE"
+        echo "Skip cleared — today's remaining warnings will show."
+        exit 0 ;;
     uninstall)
         echo "Removing power-cut reminders..."
         remove_all
@@ -218,9 +321,14 @@ case "$ACTION" in
             else
                 state="NOT loaded"
             fi
-            printf '  %-24s warns %02d:%02d every day  (%s)\n' "$label" "$h" "$m" "$state"
+            wd=""; k=0
+            while d=$(/usr/libexec/PlistBuddy -c "Print :StartCalendarInterval:${k}:Weekday" "$plist" 2>/dev/null); do
+                wd+="$d "; k=$(( k + 1 ))
+            done
+            printf '  %-24s warns %02d:%02d %s  (%s)\n' "$label" "$h" "$m" "$(days_label "$wd")" "$state"
         done < <(installed_labels)
         [ "$found" = 1 ] || echo "  no reminders installed"
+        [ "$(cat "$SKIP_FILE" 2>/dev/null)" = "$(/bin/date +%F)" ] && echo "  (today's warnings are skipped — undo with: unskip)"
         exit 0 ;;
 esac
 
