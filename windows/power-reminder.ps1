@@ -109,6 +109,9 @@ function Show-Warning {
         }
     }
 
+    Add-Type -AssemblyName System.Windows.Forms
+    Add-Type -AssemblyName System.Drawing
+
     $clock = Format-Clock $EventTime
     $body  = @"
 Power switch-over at $clock - about $GeneratorSeconds seconds without power.
@@ -118,14 +121,21 @@ Power switch-over at $clock - about $GeneratorSeconds seconds without power.
 3. Shut down or hibernate this PC if it has no UPS
 "@
 
+    # Offer a Hibernate button only when hibernation is actually enabled.
+    $hibernateOn = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Power' -Name HibernateEnabled -ErrorAction SilentlyContinue).HibernateEnabled -eq 1
+    $buttons = [System.Windows.Forms.MessageBoxButtons]::OK
+    $default = [System.Windows.Forms.MessageBoxDefaultButton]::Button1
+    if ($hibernateOn) {
+        $body   += "`n`nHibernate now?  Yes = hibernate, No = dismiss"
+        $buttons = [System.Windows.Forms.MessageBoxButtons]::YesNo
+        $default = [System.Windows.Forms.MessageBoxDefaultButton]::Button2
+    }
+
     # Alert sound, repeated so it is hard to miss.
     for ($i = 0; $i -lt 3; $i++) {
         [System.Media.SystemSounds]::Exclamation.Play()
         Start-Sleep -Milliseconds 600
     }
-
-    Add-Type -AssemblyName System.Windows.Forms
-    Add-Type -AssemblyName System.Drawing
 
     # An invisible owner form is what forces the box to stay on top of
     # whatever the user is working in.
@@ -136,15 +146,16 @@ Power switch-over at $clock - about $GeneratorSeconds seconds without power.
         $owner.Opacity       = 0
         $owner.Show()
 
-        [System.Windows.Forms.MessageBox]::Show(
+        $answer = [System.Windows.Forms.MessageBox]::Show(
             $owner,
             $body,
             "!! POWER CUT in $LeadMinutes min ($clock) !!",
-            [System.Windows.Forms.MessageBoxButtons]::OK,
+            $buttons,
             [System.Windows.Forms.MessageBoxIcon]::Warning,
-            [System.Windows.Forms.MessageBoxDefaultButton]::Button1,
+            $default,
             [System.Windows.Forms.MessageBoxOptions]::DefaultDesktopOnly
-        ) | Out-Null
+        )
+        if ($answer -eq [System.Windows.Forms.DialogResult]::Yes) { & shutdown.exe /h }
     }
     finally {
         $owner.Close()
