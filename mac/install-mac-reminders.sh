@@ -96,9 +96,11 @@ if [ "\${POWERCUT_FORCE:-0}" != "1" ] && { [ "\$left" -lt -1 ] || [ "\$left" -gt
     exit 0
 fi
 for i in 1 2 3; do /usr/bin/afplay /System/Library/Sounds/Sosumi.aiff; done &
-/usr/bin/osascript -e 'display alert "POWER CUT in ${LEAD} min (${clock})" message "${body}" as critical giving up after 120' >/dev/null 2>&1 || \
+choice=\$(/usr/bin/osascript -e 'display alert "POWER CUT in ${LEAD} min (${clock})" message "${body}" buttons {"OK", "Shut Down Now"} default button "OK" as critical giving up after 120' 2>/dev/null) || \
 /usr/bin/osascript -e 'display notification "${body}" with title "POWER CUT in ${LEAD} min (${clock})" sound name "Sosumi"'
 wait
+# Apple silicon has no real hibernate and sleep keeps RAM powered, so shut down.
+case "\$choice" in *"Shut Down Now"*) /usr/bin/osascript -e 'tell application "System Events" to shut down' ;; esac
 CMD
 }
 
