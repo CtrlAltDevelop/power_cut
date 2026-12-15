@@ -17,6 +17,15 @@
     powershell -ExecutionPolicy Bypass -File power-reminder.ps1 -Install -Times 10:00,12:00,16:30 -Lead 5
 
 .EXAMPLE
+    # Only on some days, with your own pop-up text
+    powershell -ExecutionPolicy Bypass -File power-reminder.ps1 -Install -Times 09:00,11:00 -Days Saturday,Sunday,Monday -Message "Save and close everything"
+
+.EXAMPLE
+    # Skip only today's warnings, then undo that
+    powershell -ExecutionPolicy Bypass -File power-reminder.ps1 -Skip
+    powershell -ExecutionPolicy Bypass -File power-reminder.ps1 -Unskip
+
+.EXAMPLE
     powershell -ExecutionPolicy Bypass -File power-reminder.ps1 -Status
     powershell -ExecutionPolicy Bypass -File power-reminder.ps1 -Test
 
@@ -43,6 +52,8 @@ param(
     [Parameter(ParameterSetName = 'Test')]     [switch] $Test,
     [Parameter(ParameterSetName = 'Disable')]  [switch] $Disable,
     [Parameter(ParameterSetName = 'Enable')]   [switch] $Enable,
+    [Parameter(ParameterSetName = 'Skip')]     [switch] $Skip,
+    [Parameter(ParameterSetName = 'Unskip')]   [switch] $Unskip,
 
     # Real power-event times, 24-hour HH:MM. Any number of them.
     [Parameter(ParameterSetName = 'Install')]
@@ -56,6 +67,17 @@ param(
     [ValidateRange(1, 120)]
     [int] $Lead = 2,
 
+    # Days of the week to warn on. Default: every day.
+    [Parameter(ParameterSetName = 'Install')]
+    [System.DayOfWeek[]] $Days,
+
+    # Your own pop-up text instead of the default one (no double quotes).
+    [Parameter(ParameterSetName = 'Install')]
+    [Parameter(ParameterSetName = 'Test')]
+    [Parameter(ParameterSetName = 'Show')]
+    [ValidatePattern('^[^"]*$')]
+    [string] $Message = '',
+
     # Used by the scheduled task itself: the event time to warn about.
     [Parameter(ParameterSetName = 'Show')]
     [string] $CutTime = '10:00'
@@ -67,6 +89,7 @@ Set-StrictMode -Version Latest
 $TaskFolder        = '\PowerCut'
 $TaskPrefix        = 'PowerCut'
 $GeneratorSeconds  = 20
+$SkipFile          = Join-Path $env:LOCALAPPDATA 'power_cut_skip.txt'
 
 function Parse-EventTime {
     param([Parameter(Mandatory)][string] $Text)
@@ -102,6 +125,10 @@ function Show-Warning {
     # A task Windows held back while the PC was off or asleep must not pop up
     # hours late for a cut that has already happened.
     if (-not $Force) {
+        if ((Test-Path $SkipFile) -and ((Get-Content $SkipFile -Raw).Trim() -eq (Get-Date -Format 'yyyy-MM-dd'))) {
+            Write-Verbose 'Skipped: today is marked as skipped.'
+            return
+        }
         $minutesLeft = [int][math]::Round(($EventTime - (Get-Date)).TotalMinutes)
         if ($minutesLeft -lt -1 -or $minutesLeft -gt ($LeadMinutes + 3)) {
             Write-Verbose "Skipped: $minutesLeft min from the $(Format-Clock $EventTime) event."
@@ -109,33 +136,24 @@ function Show-Warning {
         }
     }
 
-    Add-Type -AssemblyName System.Windows.Forms
-    Add-Type -AssemblyName System.Drawing
-
     $clock = Format-Clock $EventTime
-    $body  = @"
+    if ($Message) {
+        $body = $Message
+    } else {
+        $body = @"
 Power switch-over at $clock - about $GeneratorSeconds seconds without power.
 
 1. Save all your work now (Ctrl+S)
 2. Stop anything mid-task (copies, exports, builds, Windows Update)
 3. Shut down or hibernate this PC if it has no UPS
 "@
+    }
 
     # Offer a Hibernate button only when hibernation is actually enabled.
     $hibernateOn = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Power' -Name HibernateEnabled -ErrorAction SilentlyContinue).HibernateEnabled -eq 1
-    $buttons = [System.Windows.Forms.MessageBoxButtons]::OK
-    $default = [System.Windows.Forms.MessageBoxDefaultButton]::Button1
-    if ($hibernateOn) {
-        $body   += "`n`nHibernate now?  Yes = hibernate, No = dismiss"
-        $buttons = [System.Windows.Forms.MessageBoxButtons]::YesNo
-        $default = [System.Windows.Forms.MessageBoxDefaultButton]::Button2
-    }
 
-    # Alert sound, repeated so it is hard to miss.
-    for ($i = 0; $i -lt 3; $i++) {
-        [System.Media.SystemSounds]::Exclamation.Play()
-        Start-Sleep -Milliseconds 600
-    }
+    Add-Type -AssemblyName System.Windows.Forms
+    Add-Type -AssemblyName System.Drawing
 
     # An invisible owner form is what forces the box to stay on top of
     # whatever the user is working in.
@@ -146,16 +164,57 @@ Power switch-over at $clock - about $GeneratorSeconds seconds without power.
         $owner.Opacity       = 0
         $owner.Show()
 
-        $answer = [System.Windows.Forms.MessageBox]::Show(
-            $owner,
-            $body,
-            "!! POWER CUT in $LeadMinutes min ($clock) !!",
-            $buttons,
-            [System.Windows.Forms.MessageBoxIcon]::Warning,
-            $default,
-            [System.Windows.Forms.MessageBoxOptions]::DefaultDesktopOnly
-        )
-        if ($answer -eq [System.Windows.Forms.DialogResult]::Yes) { & shutdown.exe /h }
+        $minutesLeft = $LeadMinutes
+        while ($true) {
+            if (-not $Force) { $minutesLeft = [int][math]::Round(($EventTime - (Get-Date)).TotalMinutes) }
+            if ($minutesLeft -lt -1) { break }
+            $canSnooze = $minutesLeft -ge 2
+            $when = if ($minutesLeft -lt 1) { 'NOW' } else { "in $minutesLeft min" }
+
+            # MessageBox only has fixed button sets, so the text names each button.
+            $text = $body
+            if ($hibernateOn -and $canSnooze) {
+                $text += "`n`nYes = hibernate now`nNo = remind me in 1 minute`nCancel = dismiss"
+                $buttons = [System.Windows.Forms.MessageBoxButtons]::YesNoCancel
+            } elseif ($hibernateOn) {
+                $text += "`n`nYes = hibernate now`nNo = dismiss"
+                $buttons = [System.Windows.Forms.MessageBoxButtons]::YesNo
+            } elseif ($canSnooze) {
+                $text += "`n`nYes = remind me in 1 minute`nNo = dismiss"
+                $buttons = [System.Windows.Forms.MessageBoxButtons]::YesNo
+            } else {
+                $buttons = [System.Windows.Forms.MessageBoxButtons]::OK
+            }
+
+            # Alert sound, repeated so it is hard to miss.
+            for ($i = 0; $i -lt 3; $i++) {
+                [System.Media.SystemSounds]::Exclamation.Play()
+                Start-Sleep -Milliseconds 600
+            }
+
+            # Default button is the harmless last one (dismiss, or OK).
+            $default = [System.Windows.Forms.MessageBoxDefaultButton]::Button1
+            if ($buttons -eq [System.Windows.Forms.MessageBoxButtons]::YesNoCancel) { $default = [System.Windows.Forms.MessageBoxDefaultButton]::Button3 }
+            elseif ($buttons -eq [System.Windows.Forms.MessageBoxButtons]::YesNo)   { $default = [System.Windows.Forms.MessageBoxDefaultButton]::Button2 }
+
+            $answer = [System.Windows.Forms.MessageBox]::Show(
+                $owner, $text, "!! POWER CUT $when ($clock) !!",
+                $buttons,
+                [System.Windows.Forms.MessageBoxIcon]::Warning,
+                $default,
+                [System.Windows.Forms.MessageBoxOptions]::DefaultDesktopOnly
+            )
+
+            $yes = $answer -eq [System.Windows.Forms.DialogResult]::Yes
+            $no  = $answer -eq [System.Windows.Forms.DialogResult]::No
+            if ($yes -and $hibernateOn) { & shutdown.exe /h; break }
+            if (($no -and $hibernateOn -and $canSnooze) -or ($yes -and -not $hibernateOn)) {
+                Start-Sleep -Seconds 60
+                if ($Force) { $minutesLeft-- }
+                continue
+            }
+            break
+        }
     }
     finally {
         $owner.Close()
@@ -180,7 +239,7 @@ function Remove-PowerCutTasks {
 }
 
 function Install-Reminders {
-    param([Parameter(Mandatory)][datetime[]] $EventTimes, [int] $LeadMinutes)
+    param([Parameter(Mandatory)][datetime[]] $EventTimes, [int] $LeadMinutes, [System.DayOfWeek[]] $OnDays, [string] $Text)
 
     $scriptPath = $PSCommandPath
     if (-not $scriptPath) { throw 'Cannot determine this script''s path; run it from a saved .ps1 file.' }
@@ -197,9 +256,11 @@ function Install-Reminders {
         $taskName = "$TaskPrefix-$($evt.ToString('HHmm'))"
         $argument = '-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}" -CutTime "{1}" -Lead {2}' -f
                     $scriptPath, $evt.ToString('HH:mm'), $LeadMinutes
+        if ($Text) { $argument += ' -Message "{0}"' -f $Text }
 
         $action  = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $argument
-        $trigger = New-ScheduledTaskTrigger -Daily -At $warnAt
+        $trigger = if ($OnDays) { New-ScheduledTaskTrigger -Weekly -DaysOfWeek $OnDays -At $warnAt }
+                   else         { New-ScheduledTaskTrigger -Daily -At $warnAt }
         # Interactive: the pop-up must appear on the logged-on user's desktop.
         $principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive
         # No -StartWhenAvailable: a missed warning is stale, not useful. The
@@ -213,8 +274,9 @@ function Install-Reminders {
             -Action $action -Trigger $trigger -Principal $principal `
             -Settings $settings -Force | Out-Null
 
-        Write-Host ("  installed: {0,-18} warns at {1} for the {2} event (every day)" -f
-                    $taskName, (Format-Clock $warnAt), (Format-Clock $evt))
+        Write-Host ("  installed: {0,-18} warns at {1} for the {2} event ({3})" -f
+                    $taskName, (Format-Clock $warnAt), (Format-Clock $evt),
+                    $(if ($OnDays) { $OnDays -join ' ' } else { 'every day' }))
     }
 }
 
@@ -225,7 +287,7 @@ switch ($PSCmdlet.ParameterSetName) {
     'Install' {
         $events = @($Times | ForEach-Object { Parse-EventTime $_ })
         Write-Host "Installing power-cut reminders ($Lead min before each event)..."
-        Install-Reminders -EventTimes $events -LeadMinutes $Lead
+        Install-Reminders -EventTimes $events -LeadMinutes $Lead -OnDays $Days -Text $Message
         Write-Host ''
         Write-Host 'Test the pop-up right now with:'
         Write-Host ("  powershell -ExecutionPolicy Bypass -File `"{0}`" -Test" -f $PSCommandPath)
@@ -278,7 +340,21 @@ switch ($PSCmdlet.ParameterSetName) {
                 $state = if ($t.State -eq 'Disabled') { 'PAUSED' } else { "$($t.State)" }
                 Write-Host ("  {0,-18} {1,-8} next run {2}" -f $t.TaskName, $state, $info.NextRunTime)
             }
+            if ((Test-Path $SkipFile) -and ((Get-Content $SkipFile -Raw).Trim() -eq (Get-Date -Format 'yyyy-MM-dd'))) {
+                Write-Host "  (today's warnings are skipped - undo with: -Unskip)"
+            }
         }
+    }
+
+    'Skip' {
+        Get-Date -Format 'yyyy-MM-dd' | Set-Content $SkipFile
+        Write-Host "Today's warnings are skipped. Tomorrow they come back by themselves."
+        Write-Host ("Undo with:  powershell -ExecutionPolicy Bypass -File `"{0}`" -Unskip" -f $PSCommandPath)
+    }
+
+    'Unskip' {
+        Remove-Item $SkipFile -ErrorAction SilentlyContinue
+        Write-Host "Skip cleared - today's remaining warnings will show."
     }
 
     'Test' {
